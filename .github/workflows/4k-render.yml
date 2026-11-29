@@ -8,8 +8,8 @@ run-name: ${{ inputs.episode }} · 4K 正片
 # episode (required, e.g. SC008) and stage (e.g. motion). Resolves
 # projects/<episode>-*/ from the episode id, reads durationInFrames
 # from its timeline/render-props.json, and renders in 9 parallel
-# ~2000-frame chunks at 4K (scale 2.0, crf 18), then concatenates
-# with ffmpeg -c copy.
+# ~2000-frame chunks at 4K (scale 2.0, video-bitrate 12M,
+# concurrency 2), then concatenates with ffmpeg -c copy.
 # Standing rule: 4K always renders in chunks — a single job exceeds
 # the 6h Actions cap (AS001 hit it at 13952/16035 frames) and local
 # runs die on VM restarts.

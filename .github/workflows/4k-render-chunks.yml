@@ -1,17 +1,31 @@
 name: Render 4K chunks (partial)
+# run-name 带上分集：codev 观察窗口靠它认出这个 run 是哪一集的。
+run-name: ${{ inputs.episode }} · 4K 返修分块
 
 # Re-render only the requested 4K chunks of a finished film (fix pass).
-# The full 4k-render.yml always renders all 8 chunks; use this one when a
-# review fix touches only some chunks, so the unaffected chunks are reused
-# from the earlier run's artifacts and re-concatenated locally.
-# Trigger: workflow_dispatch only, inputs: episode (e.g. SC008) and chunks
-# (comma-separated chunk ids, e.g. "00,03,04,05" — the 8-chunk split from
-# 4k-render.yml: size = ceil(total/8), chunk i covers i*size .. min((i+1)*size-1, total-1)).
-# Output: one Actions artifact per requested chunk, named chunk-<id>
-# (same names as the full workflow, retention 7 days). No concat job here:
-# download the new chunks plus the unaffected old chunks from the earlier
-# run and concat with ffmpeg -c copy locally.
-# Lives on john only — never main.
+# The full 4k-render.yml always renders all 9 chunks; use this one when a
+# review fix touches only some chunks. Split follows 4k-render.yml:
+# size = ceil(total/9), chunk i covers i*size .. min((i+1)*size-1, total-1).
+#
+# Reuse model (2026-11-29, jo 定「修」): the unaffected chunks are NOT
+# taken from an earlier run — the full workflow deletes its R2 scratch
+# chunks after concat, so nothing reusable survives there. Instead they
+# are cut out of the currently delivered film itself (the film asset
+# registered in codev, R2 key <episode>/<ProjectName>-4K.mp4): every
+# chunk boundary in that film is a keyframe (the chunks were encoded
+# independently and joined with ffmpeg -c copy), so
+# `ffmpeg -ss <start> -t <dur> -c copy` reproduces each unaffected chunk
+# exactly. The re-rendered chunks go to the same R2 scratch prefix as
+# the full workflow (renders/<episode>/<run_id>/); a concat job then
+# joins all 9 chunks in Actions, verifies the result's total frame
+# count equals the delivered film's, uploads it to the same R2 key and
+# registers it in codev as a new film version, then deletes the
+# scratch chunks. A frame-count mismatch fails the run — no silent
+# delivery. No Actions artifacts are used anywhere.
+# Trigger: workflow_dispatch only, inputs: episode (e.g. SC008) and
+# chunks (comma-separated chunk ids, e.g. "00,03,04,05").
+# Lives in sandal5hw/c2v-render; render code is checked out from
+# sandal5/c2v@john at runtime.
 
 on:
   workflow_dispatch:
@@ -39,6 +53,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.chunks.outputs.matrix }}
+      full_matrix: ${{ steps.chunks.outputs.full_matrix }}
+      need_film: ${{ steps.chunks.outputs.need_film }}
       episode: ${{ steps.resolve.outputs.episode }}
       project_dir: ${{ steps.resolve.outputs.project_dir }}
       project_name: ${{ steps.resolve.outputs.project_name }}
@@ -53,6 +69,45 @@ jobs:
           repository: sandal5/c2v
           token: ${{ secrets.C2V_READ_TOKEN }}
           ref: john
+
+      # Chunks and the film move through R2 — fail in 1 minute if the
+      # R2 credentials are missing instead of after the renders.
+      - name: Preflight R2 credentials
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ID: ${{ secrets.R2_TOKEN_ID }}
+          DIR_TOKEN: ${{ secrets.DIRECTOR_TOKEN }}
+        run: |
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ] || [ -z "$R2_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and/or R2_TOKEN_ID in repo secrets — chunks and the film are delivered via R2 (S3), cannot proceed."
+            exit 1
+          fi
+          if [ -z "$DIR_TOKEN" ]; then
+            echo "::warning::DIRECTOR_TOKEN missing — the film will land on R2 but cannot be registered in codev automatically."
+          fi
+          echo "R2 credentials present."
+
+      # 真写探针：写一个小文件再删掉，写不进 1 分钟内就失败，不要
+      # 等块都渲完才在上传步暴露（同 4k-render.yml）。
+      - name: Probe R2 write access
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          KEY="renders/_probe/${{ github.run_id }}.txt"
+          echo "probe" > probe.txt
+          if ! aws s3 cp probe.txt "s3://codev/$KEY" --endpoint-url "$R2_ENDPOINT"; then
+            echo "::error::R2 write probe (S3) failed — check R2_TOKEN_ID and CLOUDFLARE_API_TOKEN (the object read/write R2 token for bucket codev). Rendering has NOT started yet."
+            exit 1
+          fi
+          aws s3 rm "s3://codev/$KEY" --endpoint-url "$R2_ENDPOINT" || true
+          echo "R2 write probe (S3) OK."
 
       - name: Resolve project dir
         id: resolve
@@ -72,7 +127,7 @@ jobs:
           test -f "$DIR/timeline/render-props.json" || { echo "No render-props.json in $DIR" >&2; exit 1; }
           test -f "$DIR/voice/master.wav" || { echo "No voice/master.wav in $DIR" >&2; exit 1; }
 
-      - name: Compute requested chunk matrix
+      - name: Compute chunk matrices
         id: chunks
         run: |
           python3 - "${{ steps.resolve.outputs.project_dir }}" "${{ inputs.chunks }}" <<'EOF' >> "$GITHUB_OUTPUT"
@@ -80,23 +135,44 @@ jobs:
           props = json.load(open(f"{sys.argv[1]}/timeline/render-props.json"))
           total = int(props["durationInFrames"])
           wanted = [c.strip() for c in sys.argv[2].split(",") if c.strip()]
-          n = 8
+          n = 9
           size = math.ceil(total / n)
-          chunks = []
+          all_chunks = []
           for i in range(n):
               start = i * size
               if start >= total:
                   break
               end = min(start + size - 1, total - 1)
-              cid = f"{i:02d}"
-              if cid in wanted:
-                  chunks.append({"id": cid, "frames": f"{start}-{end}", "count": end - start + 1})
+              all_chunks.append({"id": f"{i:02d}", "frames": f"{start}-{end}", "start": start, "count": end - start + 1})
+          chunks = [c for c in all_chunks if c["id"] in wanted]
           if len(chunks) != len(wanted):
               raise SystemExit(f"Requested chunks {wanted} do not all exist (total {total}, size {size})")
           print(f"total_frames={total}")
           print(f"matrix={json.dumps({'include': chunks})}")
+          print(f"full_matrix={json.dumps({'include': all_chunks})}")
+          print(f"need_film={'true' if len(chunks) < len(all_chunks) else 'false'}")
           EOF
           cat "$GITHUB_OUTPUT"
+
+      # 复用源是已交付正片：只要有未改块要切，就先确认正片在 R2 上，
+      # 别等点名块渲完才发现没源可切。
+      - name: Check delivered film exists on R2
+        if: steps.chunks.outputs.need_film == 'true'
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          KEY="${{ steps.resolve.outputs.episode }}/${{ steps.resolve.outputs.project_name }}-4K.mp4"
+          if ! aws s3api head-object --bucket codev --key "$KEY" --endpoint-url "$R2_ENDPOINT" > /dev/null; then
+            echo "::error::Delivered film not found on R2 (codev/$KEY) — the unaffected chunks are cut from it, so a partial re-render is impossible until a full 4k-render.yml run has delivered this episode."
+            exit 1
+          fi
+          echo "Delivered film present: codev/$KEY"
 
   render-chunk:
     runs-on: ubuntu-latest
@@ -154,21 +230,206 @@ jobs:
           test -f master.wav && echo "master.wav ok"
           test -n "$(ls media)" && echo "media resolves ($(ls media | wc -l) files)"
 
+      # 码率按系列标准 12M（总则），与 4k-render.yml 一致。
       - name: Render chunk ${{ matrix.id }} (frames ${{ matrix.frames }})
         env:
           TMPDIR: ${{ github.workspace }}/tmp-remotion
         run: |
           mkdir -p "$TMPDIR" output
-          ./node_modules/.bin/remotion render src/renderer/index.ts Documentary output/chunk-${{ matrix.id }}.mp4 --props=${{ needs.setup.outputs.project_dir }}/timeline/render-props.json --public-dir=${{ needs.setup.outputs.project_dir }}/render-public --scale=2.0 --crf=18 --frames=${{ matrix.frames }}
+          ./node_modules/.bin/remotion render src/renderer/index.ts Documentary output/chunk-${{ matrix.id }}.mp4 --props=${{ needs.setup.outputs.project_dir }}/timeline/render-props.json --public-dir=${{ needs.setup.outputs.project_dir }}/render-public --scale=2.0 --video-bitrate=12M --concurrency=2 --frames=${{ matrix.frames }}
 
       - name: Verify chunk
         run: |
           ls -la output/chunk-${{ matrix.id }}.mp4
           ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames,codec_name -show_entries format=duration,size -of default=noprint_wrappers=1 output/chunk-${{ matrix.id }}.mp4
 
-      - name: Upload chunk
-        uses: actions/upload-artifact@v4
-        with:
-          name: chunk-${{ matrix.id }}
-          path: output/chunk-${{ matrix.id }}.mp4
-          retention-days: 7
+      # Chunk goes straight to R2 scratch (renders/<episode>/<run_id>/),
+      # same prefix scheme as the full workflow — never an artifact.
+      - name: Upload chunk to R2
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          KEY="renders/${{ needs.setup.outputs.episode }}/${{ github.run_id }}/chunk-${{ matrix.id }}.mp4"
+          echo "Uploading chunk to R2 codev/$KEY"
+          aws s3 cp "output/chunk-${{ matrix.id }}.mp4" "s3://codev/$KEY" --endpoint-url "$R2_ENDPOINT" --content-type video/mp4
+          echo "Uploaded: codev/$KEY"
+
+  # Cut the unaffected chunks out of the delivered film, join all 9
+  # chunks, verify the frame count against the delivered film, then
+  # upload + register as a new film version (same key, same register
+  # call as 4k-render.yml) and delete the scratch chunks.
+  concat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs: [setup, render-chunk]
+    steps:
+      - name: Check ffmpeg
+        run: |
+          command -v ffmpeg || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          ffmpeg -version | head -n 1
+
+      - name: Download delivered film and re-rendered chunks from R2
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          MATRIX: ${{ needs.setup.outputs.matrix }}
+          NEED_FILM: ${{ needs.setup.outputs.need_film }}
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          mkdir -p chunks
+          EPISODE="${{ needs.setup.outputs.episode }}"
+          if [ "$NEED_FILM" = "true" ]; then
+            KEY="$EPISODE/${{ needs.setup.outputs.project_name }}-4K.mp4"
+            echo "Downloading delivered film from R2 codev/$KEY"
+            aws s3 cp "s3://codev/$KEY" film-original.mp4 --endpoint-url "$R2_ENDPOINT"
+            ls -la film-original.mp4
+          fi
+          PREFIX="renders/$EPISODE/${{ github.run_id }}"
+          for id in $(python3 -c "import json,os; print(' '.join(c['id'] for c in json.loads(os.environ['MATRIX'])['include']))"); do
+            echo "Downloading re-rendered chunk $id from R2 codev/$PREFIX/chunk-$id.mp4"
+            aws s3 cp "s3://codev/$PREFIX/chunk-$id.mp4" "chunks/chunk-$id.mp4" --endpoint-url "$R2_ENDPOINT"
+          done
+          ls -la chunks/
+
+      - name: Cut reused chunks, concatenate and verify frame count
+        env:
+          FULL_MATRIX: ${{ needs.setup.outputs.full_matrix }}
+          MATRIX: ${{ needs.setup.outputs.matrix }}
+          TOTAL_FRAMES: ${{ needs.setup.outputs.total_frames }}
+          NEED_FILM: ${{ needs.setup.outputs.need_film }}
+          PROJECT_NAME: ${{ needs.setup.outputs.project_name }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess, sys
+          from fractions import Fraction
+
+          def probe_frames(path):
+              out = subprocess.run(
+                  ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+                   "-show_entries", "stream=nb_read_frames,nb_frames", "-of", "json", path],
+                  capture_output=True, text=True)
+              if out.returncode != 0:
+                  raise SystemExit(f"::error::ffprobe failed on {path}: {out.stderr.strip()}")
+              s = json.loads(out.stdout)["streams"][0]
+              n = s.get("nb_read_frames") or s.get("nb_frames")
+              if not n or n == "N/A":
+                  raise SystemExit(f"::error::Cannot read frame count of {path}")
+              return int(n)
+
+          def probe_fps(path):
+              out = subprocess.run(
+                  ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                   "-show_entries", "stream=r_frame_rate", "-of", "json", path],
+                  capture_output=True, text=True)
+              s = json.loads(out.stdout)["streams"][0]
+              return float(Fraction(s["r_frame_rate"]))
+
+          all_chunks = json.loads(os.environ["FULL_MATRIX"])["include"]
+          wanted = {c["id"] for c in json.loads(os.environ["MATRIX"])["include"]}
+          total = int(os.environ["TOTAL_FRAMES"])
+          need_film = os.environ["NEED_FILM"] == "true"
+          project = os.environ["PROJECT_NAME"]
+
+          orig_frames = total
+          if need_film:
+              orig_frames = probe_frames("film-original.mp4")
+              print(f"Delivered film frames: {orig_frames}; timeline total: {total}")
+              if orig_frames != total:
+                  raise SystemExit(
+                      f"::error::Delivered film has {orig_frames} frames but the current timeline totals {total} — "
+                      "chunk boundaries no longer line up with the delivered film. Run the full 4k-render.yml instead; nothing was delivered.")
+              fps = probe_fps("film-original.mp4")
+              print(f"Delivered film fps: {fps}")
+              for c in all_chunks:
+                  if c["id"] in wanted:
+                      continue
+                  start_s = c["start"] / fps
+                  dur_s = c["count"] / fps
+                  out_path = f"chunks/chunk-{c['id']}.mp4"
+                  cmd = ["ffmpeg", "-y", "-ss", f"{start_s:.6f}", "-i", "film-original.mp4",
+                         "-t", f"{dur_s:.6f}", "-c", "copy", "-avoid_negative_ts", "make_zero", out_path]
+                  print("Cut reused chunk:", " ".join(cmd))
+                  r = subprocess.run(cmd, capture_output=True, text=True)
+                  if r.returncode != 0:
+                      raise SystemExit(f"::error::Cutting chunk {c['id']} from the delivered film failed: {r.stderr.strip()[-500:]}")
+                  got = probe_frames(out_path)
+                  if got != c["count"]:
+                      raise SystemExit(
+                          f"::error::Cut chunk {c['id']} has {got} frames, expected {c['count']} — boundary is not clean in the delivered film. Nothing was delivered.")
+                  print(f"Chunk {c['id']}: cut {got} frames OK")
+
+          with open("concat-list.txt", "w") as f:
+              for c in all_chunks:
+                  f.write(f"file 'chunks/chunk-{c['id']}.mp4'\n")
+          os.makedirs("output", exist_ok=True)
+          out_film = f"output/{project}-4K.mp4"
+          r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat-list.txt",
+                              "-c", "copy", out_film], capture_output=True, text=True)
+          if r.returncode != 0:
+              raise SystemExit(f"::error::Concat failed: {r.stderr.strip()[-500:]}")
+          new_frames = probe_frames(out_film)
+          print(f"Concatenated film frames: {new_frames}; expected: {orig_frames}")
+          if new_frames != orig_frames:
+              raise SystemExit(
+                  f"::error::Frame count mismatch after concat: got {new_frames}, delivered film has {orig_frames}. Nothing was uploaded or registered.")
+          print("Frame count verified — safe to deliver.")
+          EOF
+          ls -la "output/${{ needs.setup.outputs.project_name }}-4K.mp4"
+          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames,codec_name -show_entries format=duration,size -of default=noprint_wrappers=1 "output/${{ needs.setup.outputs.project_name }}-4K.mp4"
+
+      - name: Upload 4K film to codev R2
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          FILE="output/${{ needs.setup.outputs.project_name }}-4K.mp4"
+          KEY="${{ needs.setup.outputs.episode }}/${{ needs.setup.outputs.project_name }}-4K.mp4"
+          echo "Uploading $FILE to R2 codev/$KEY"
+          ls -la "$FILE"
+          aws s3 cp "$FILE" "s3://codev/$KEY" --endpoint-url "$R2_ENDPOINT" --content-type video/mp4
+          echo "Film on R2: codev/$KEY"
+
+      - name: Register film asset in codev
+        run: |
+          set -euo pipefail
+          KEY="${{ needs.setup.outputs.episode }}/${{ needs.setup.outputs.project_name }}-4K.mp4"
+          curl -sS -f -X POST "https://codev.nbfun.com/api/episodes/${{ needs.setup.outputs.episode }}/assets" \
+            -H "Authorization: Bearer ${{ secrets.DIRECTOR_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            --data-raw "{\"kind\":\"film\",\"r2_key\":\"$KEY\",\"label\":\"4K 正片 (${{ needs.setup.outputs.project_name }}-4K.mp4)\"}"
+          echo "Registered film asset in codev: $KEY"
+
+      # Scratch chunks are only deleted after the new film version is
+      # safely on R2 and registered; on any earlier failure they stay
+      # for a re-run of just this job (same run_id → same prefix).
+      - name: Delete scratch chunks from R2
+        env:
+          CF_TOKEN_VALUE: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_TOKEN_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          MATRIX: ${{ needs.setup.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          export AWS_SECRET_ACCESS_KEY="$(printf %s "$CF_TOKEN_VALUE" | sha256sum | cut -d' ' -f1)"
+          PREFIX="renders/${{ needs.setup.outputs.episode }}/${{ github.run_id }}"
+          for id in $(python3 -c "import json,os; print(' '.join(c['id'] for c in json.loads(os.environ['MATRIX'])['include']))"); do
+            aws s3 rm "s3://codev/$PREFIX/chunk-$id.mp4" --endpoint-url "$R2_ENDPOINT"
+          done
+          echo "Scratch chunks deleted: codev/$PREFIX/"
