@@ -147,6 +147,9 @@ jobs:
           if [ -d ../research-package/media ]; then
             ln -s ../research-package/media media
           fi
+          if [ -d ../derived ]; then
+            ln -s ../derived derived
+          fi
           if [ -f ../voice/master.wav ]; then
             cp ../voice/master.wav master.wav
           elif [ -n "${DIRECTOR_TOKEN:-}" ]; then

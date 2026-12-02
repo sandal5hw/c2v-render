@@ -204,6 +204,9 @@ jobs:
           ln -s ../../../assets/images images
           ln -s ../../../assets/video video
           ln -s ../research-package/media media
+          if [ -d ../derived ]; then
+            ln -s ../derived derived
+          fi
           cp ../voice/master.wav master.wav
           ls -la
           test -f master.wav && echo "master.wav ok"
