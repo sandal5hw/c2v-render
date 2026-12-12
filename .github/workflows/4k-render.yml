@@ -48,7 +48,7 @@ concurrency:
 jobs:
   setup:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30  # 2026-12-12 SC029: checkout john fetch 超 10 分钟被取消三次（仓库变大），setup 放宽到 30
     outputs:
       matrix: ${{ steps.chunks.outputs.matrix }}
       episode: ${{ steps.resolve.outputs.episode }}
